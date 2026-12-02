@@ -16,9 +16,13 @@ dependencies = [
     "websockets>=15",
 ]
 
+[project.optional-dependencies]
+telegram = ["httpx>=0.28.1"]
+
 [project.scripts]
 agent-bridge = "agent_bridge.__main__:main"
 agent-bridge-stdio = "agent_bridge.stdio_shim:main"
+agent-bridge-telegram = "agent_bridge.telegram.__main__:main"
 
 [build-system]
 requires = ["uv_build>=0.9.13,<0.10.0"]

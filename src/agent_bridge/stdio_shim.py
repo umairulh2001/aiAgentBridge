@@ -9,37 +9,40 @@ notifications (or keeps them for `wait_for_message` in wait mode). Tool calls ar
 proxied to the hub over the same socket.
 
     agent-bridge-stdio --name claude-main [--room default] [--hub ws://127.0.0.1:8765] [--token ...] [--push channel|wait]
+                       [--trust-user alias,...]
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import itertools
 import json
 import logging
 import os
+import secrets
 import sys
+import time
 from collections import deque
 from typing import Any
 from urllib.parse import urlencode
 
 import anyio
 import mcp.types as types
-import websockets
 from mcp.server.context import CallNext, ServerRequestContext
 from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
+from mcp_types import METHOD_NOT_FOUND, ErrorData, JSONRPCError, JSONRPCRequest
 
-from .hub import CHANNEL, DEFAULT_ROOM, INBOX_MAX, WAIT, BridgeError
+from .hub import CHANNEL, DEFAULT_ROOM, INBOX_MAX, TRUST_TTL, WAIT, BridgeError, parse_trust_users
+from .hub_client import CALL_TIMEOUT, HubSocket
 from .mcp_server import CHANNEL_METHOD, INSTRUCTIONS, MAX_WAIT, TOOLS, BridgeServer, _channel_params, _result
 
 log = logging.getLogger("agent_bridge.stdio")
 
-CALL_TIMEOUT = 15.0
-DRAIN_DELAY = 3.0  # seconds after notifications/initialized before pushing
+DRAIN_DELAY = 3.0  # seconds after `notifications/initialized` before pushing
 
 
-class Shim:
+class Shim(HubSocket):
     def __init__(
         self,
         hub: str,
@@ -49,23 +52,20 @@ class Shim:
         token: str | None = None,
         push: str = CHANNEL,
         client: str = "claude-code-stdio",
+        trust_users: frozenset[str] = frozenset(),
     ) -> None:
-        self.hub = hub.rstrip("/")
+        super().__init__(hub, token=token, call_timeout=CALL_TIMEOUT)
         self.requested = name
         self.room = room  # updated by join_room, so a reconnect rejoins the current room
-        self.token = token
         self.push_mode = push
         self.client = client
+        self.trust_users = trust_users
+        self.instance = secrets.token_hex(16)  # stays the same across reconnects, private to this process
         self.name: str | None = None
         self.conn: Any = None  # MCP Connection, set once the client initializes
         self.ready = False  # True once the client can take channel pushes
-        self.ws: Any = None
-        self.connected = asyncio.Event()
         self.inbox: deque[dict[str, Any]] = deque()
         self.changed = asyncio.Event()
-        self.pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self.ids = itertools.count(1)
-        self.notice: str | None = None
         self.server = BridgeServer(
             "agent-bridge",
             version="0.1.0",
@@ -81,48 +81,24 @@ class Shim:
         q = {"name": self.name or self.requested, "room": self.room, "client": self.client}
         if self.token:
             q["token"] = self.token
+        if self.trust_users:
+            q["trust_user"] = ",".join(sorted(self.trust_users))
         return f"{self.hub}/ws?{urlencode(q)}"
 
-    async def run_socket(self) -> None:
-        """Keep a WebSocket to the hub open, reconnecting with backoff."""
-        delay = 0.5
-        while True:
-            try:
-                async with websockets.connect(self._ws_url(), max_size=2**20) as ws:
-                    self.ws = ws
-                    delay = 0.5
-                    async for raw in ws:
-                        await self._on_frame(json.loads(raw))
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # connection refused, dropped, ...
-                log.warning("hub connection failed: %s", e)
-            finally:
-                self.ws = None
-                self.connected.clear()
-                for fut in self.pending.values():
-                    if not fut.done():
-                        fut.set_exception(BridgeError("lost connection to the hub"))
-                self.pending.clear()
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 10)
+    def _headers(self) -> dict[str, str]:
+        return {"X-Agent-Instance": self.instance}
 
-    async def _on_frame(self, frame: dict[str, Any]) -> None:
-        kind = frame.get("type")
-        if kind == "message":
-            await self._deliver(frame)
-        elif "id" in frame and (fut := self.pending.pop(frame["id"], None)) and not fut.done():
-            fut.set_result(frame)
-        elif kind == "registered":  # unsolicited: our registration on connect
-            self.name = frame["name"]
-            self.room = frame.get("room", self.room)
-            self.connected.set()
-            if frame.get("suffixed"):
-                self.notice = f"name {self.requested!r} is held by a live session; you are registered as {self.name!r}"
-            log.info("registered with hub as %s in room %s", self.name, self.room)
+    def _registered(self, frame: dict[str, Any]) -> None:
+        self.name = frame["name"]
+        self.room = frame.get("room", self.room)
+        self.connected.set()
+        if frame.get("suffixed"):
+            self.notice = f"name {self.requested!r} is held by a live session; you are registered as {self.name!r}"
+        log.info("registered with hub as %s in room %s", self.name, self.room)
 
     async def _deliver(self, frame: dict[str, Any]) -> None:
         msg = {k: v for k, v in frame.items() if k != "type"}
+        msg["_received"] = time.monotonic()
         if self.push_mode == CHANNEL and self.conn is not None and self.ready:
             # Claude doesn't advertise whether it surfaces channel pushes (it doesn't in `claude -p`,
             # or without the channels flag), so a pushed message is also kept for wait_for_message
@@ -134,22 +110,12 @@ class Shim:
         self.inbox.append(msg)
         self.changed.set()
 
-    async def call(self, frame: dict[str, Any]) -> dict[str, Any]:
-        try:
-            await asyncio.wait_for(self.connected.wait(), CALL_TIMEOUT)
-        except TimeoutError:
-            raise BridgeError(f"cannot reach the agent-bridge hub at {self.hub}; is it running?") from None
-        rid = next(self.ids)
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self.pending[rid] = fut
-        await self.ws.send(json.dumps({**frame, "id": rid}))
-        reply = await asyncio.wait_for(fut, CALL_TIMEOUT)
-        reply.pop("id", None)
-        if reply.get("type") == "error":
-            raise BridgeError(reply.get("error", "hub error"))
-        if note := reply.pop("notice", None):
-            self.notice = note
-        return reply
+    def _current(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """A kept message as the client should see it now: trust doesn't outlast TRUST_TTL here either."""
+        out = {k: v for k, v in msg.items() if k != "_received"}
+        if time.monotonic() - msg["_received"] > TRUST_TTL:
+            out.pop("trusted", None)
+        return out
 
     # -------------------------------------------------------------- MCP side
 
@@ -159,11 +125,15 @@ class Shim:
             self.conn = ctx.session._connection
             caps = (ctx.params or {}).get("capabilities")
             log.info("client initialized: %s capabilities=%s", (ctx.params or {}).get("clientInfo"), json.dumps(caps))
-        elif ctx.method == "notifications/initialized" and self.push_mode == CHANNEL:
+        elif ctx.method == "notifications/initialized":
+            self._schedule_ready()
+        return result
+
+    def _schedule_ready(self) -> None:
+        if self.push_mode == CHANNEL:
             # Claude Code drops channel notifications sent right after the handshake (seen live: a
             # backlog pushed 0.5s after initialize never showed up). Hold pushes until it has settled.
             asyncio.get_running_loop().call_later(DRAIN_DELAY, self._mark_ready)
-        return result
 
     def _mark_ready(self) -> None:
         self.ready = True
@@ -175,7 +145,7 @@ class Shim:
             if self.conn is None:
                 return
             if not msg.get("pushed"):
-                await self.conn.notify(CHANNEL_METHOD, _channel_params(msg))
+                await self.conn.notify(CHANNEL_METHOD, _channel_params(self._current(msg)))
                 msg["pushed"] = True
 
     async def _list_tools(self, ctx: ServerRequestContext[Any, Any], params: Any) -> types.ListToolsResult:
@@ -203,6 +173,7 @@ class Shim:
                 "push_mode": self.push_mode,
                 "push_ready": self.push_mode == CHANNEL and self.ready,
                 "queued": len(self.inbox),
+                "trust_users": me.get("trust_users", []),
                 "via": "stdio adapter",
             }
         if tool == "register":
@@ -244,18 +215,44 @@ class Shim:
                     await asyncio.wait_for(self.changed.wait(), min(left, 15))
                 except TimeoutError:
                     await ctx.session.report_progress(timeout - left, timeout, "waiting for messages")
-            out = [self.inbox.popleft() for _ in range(min(max_items, len(self.inbox)))]
+            out = [self._current(self.inbox.popleft()) for _ in range(min(max_items, len(self.inbox)))]
             return {"messages": out, "remaining": len(self.inbox)}
         raise BridgeError(f"unknown tool {tool!r}")
+
+    async def run_mcp(self, read: Any, write: Any) -> None:
+        """Serve MCP on a stream pair, forcing the `initialize` handshake.
+
+        Newer Claude Code opens with a 2026-07-28 `server/discover` probe, and on a connection of
+        that era it skips channel notifications altogether ("no unsolicited notification path"),
+        even on a subscriptions/listen stream. Answering the probe with "method not found" makes
+        the client fall back to `initialize`, where pushes are shown. The probe never reaches the
+        SDK, which would otherwise lock the connection into the 2026-07-28 era.
+        """
+        send, recv = anyio.create_memory_object_stream[Any](0)
+
+        async def relay() -> None:
+            async with send:
+                async for item in read:
+                    msg = getattr(item, "message", None)
+                    if isinstance(msg, JSONRPCRequest) and msg.method == "server/discover":
+                        log.info("refused server/discover so the client uses the initialize handshake")
+                        err = ErrorData(code=METHOD_NOT_FOUND, message="server/discover is not supported; use initialize")
+                        await write.send(SessionMessage(JSONRPCError(jsonrpc="2.0", id=msg.id, error=err)))
+                        continue
+                    await send.send(item)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(relay)
+            await self.server.run(recv, write, self.server.create_initialization_options())
+            tg.cancel_scope.cancel()
 
     async def serve(self) -> None:
         async with stdio_server() as (read, write):
             sock = asyncio.create_task(self.run_socket())
             try:
-                await self.server.run(read, write, self.server.create_initialization_options())
+                await self.run_mcp(read, write)
             finally:
                 sock.cancel()
-
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="agent-bridge-stdio", description="stdio MCP adapter for the agent-bridge hub")
@@ -264,6 +261,11 @@ def main() -> None:
     p.add_argument("--hub", default=os.environ.get("BRIDGE_HUB", "ws://127.0.0.1:8765"), help="hub base URL (ws://...)")
     p.add_argument("--token", default=os.environ.get("BRIDGE_TOKEN"))
     p.add_argument("--push", choices=[CHANNEL, WAIT], default=os.environ.get("BRIDGE_PUSH", CHANNEL))
+    p.add_argument(
+        "--trust-user",
+        default=os.environ.get("BRIDGE_TRUST_USER", ""),
+        help="comma-separated user aliases this session accepts as its own user (env BRIDGE_TRUST_USER)",
+    )
     p.add_argument("--log-level", default="info")
     p.add_argument("--log-file", default=os.environ.get("BRIDGE_LOG_FILE"), help="also append logs to this file")
     a = p.parse_args()
@@ -274,7 +276,9 @@ def main() -> None:
     logging.basicConfig(
         level=a.log_level.upper(), handlers=handlers, format="%(asctime)s agent-bridge-stdio %(levelname)s: %(message)s"
     )
-    shim = Shim(a.hub, a.name or "claude", room=a.room or DEFAULT_ROOM, token=a.token, push=a.push)
+    shim = Shim(
+        a.hub, a.name or "claude", room=a.room or DEFAULT_ROOM, token=a.token, push=a.push, trust_users=parse_trust_users(a.trust_user)
+    )
     anyio.run(shim.serve)
 
 

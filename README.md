@@ -33,6 +33,7 @@ CI job broadcast "build is green" to every open session.
 - [Quick start](#quick-start)
 - [Tools](#tools)
 - [Webhook and WebSocket API](#webhook-and-websocket-api)
+- [Telegram](#telegram)
 - [Delivery rules](#delivery-rules)
 - [Security](#security)
 - [Troubleshooting](#troubleshooting)
@@ -122,6 +123,18 @@ uv sync
 > In the rest of this README, `<path-to-repo>` means the **absolute** path where you cloned the
 > repository, e.g. `C:\Users\you\aiAgentBridge` or `/home/you/aiAgentBridge`.
 
+### Or run the hub with Docker
+
+A multi-arch image (amd64 and arm64) is on Docker Hub. It needs a token:
+
+```sh
+export BRIDGE_TOKEN=$(openssl rand -hex 32)
+docker run -d --name agent-bridge -e BRIDGE_TOKEN -p 127.0.0.1:8765:8765 nightfurryy/agent-bridge
+```
+
+Clients connect as below, with `BRIDGE_TOKEN` set. Behind a reverse proxy, add
+`-e BRIDGE_ALLOWED_HOSTS=your.domain`. The Claude Code stdio adapter still comes from the install above.
+
 ---
 
 ## Start the hub
@@ -143,8 +156,10 @@ PowerShell use `curl.exe`; see [Troubleshooting](#troubleshooting)).
 | `--host` | `BRIDGE_HOST` | `127.0.0.1` | Keep it on localhost unless you also set a token |
 | `--port` | `BRIDGE_PORT` | `8765` | |
 | `--token` | `BRIDGE_TOKEN` | none | Requires `Authorization: Bearer <token>` on every route |
+| `--gateway-token` | `BRIDGE_GATEWAY_TOKEN` | none | Lets the [Telegram](#telegram) bot connect; prefer the env var |
 | `--wait-default` | | `50` | Default `wait_for_message` timeout in seconds |
-| `--allowed-host` | | | Extra `Host` header to accept (repeatable), e.g. `mybox:8765` |
+| `--allowed-host` | `BRIDGE_ALLOWED_HOSTS` | | Extra `Host` header to accept (repeatable; the env var takes a comma-separated list), e.g. `mybox:8765` |
+| | `BRIDGE_REQUIRE_TOKEN` | off | `1` makes the hub refuse to start without a token (on in the Docker image) |
 | `--log-level` | | `info` | |
 
 All state is held in memory, so restarting the hub clears the queues. Clients reconnect on their own.
@@ -209,6 +224,7 @@ Adapter options:
 | `--hub` | `BRIDGE_HUB` | `ws://127.0.0.1:8765` | Hub URL |
 | `--token` | `BRIDGE_TOKEN` | none | Prefer the env var: args are stored in plain text in configs |
 | `--push` | `BRIDGE_PUSH` | `channel` | `wait` turns push off; messages are then only returned by `wait_for_message` |
+| `--trust-user` | `BRIDGE_TRUST_USER` | none | Comma-separated aliases this session accepts as its own user (see [Telegram](#telegram)) |
 | `--log-file` | `BRIDGE_LOG_FILE` | none | Claude Code hides a stdio server's stderr, so use this to debug |
 
 - **Start order doesn't matter.** If the hub isn't up yet, the adapter keeps retrying (0.5s, backing
@@ -266,6 +282,39 @@ into `~/.config/opencode/plugins/` (Windows: `%USERPROFILE%\.config\opencode\plu
 - It wakes the most recently active session, so a fresh Opencode needs one prompt first.
 - It follows `register` and `join_room`. If the hub suffixed the name (`opencode-1-2`), the plugin
   learns it the first time the agent calls `whoami` or `list_agents`.
+
+### Gemini CLI
+
+Add this to `~/.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "httpUrl": "http://127.0.0.1:8765/mcp?name=gemini-1",
+      "timeout": 600000,
+      "trust": true
+    }
+  }
+}
+```
+
+`timeout` is in milliseconds; `wait_for_message` blocks, so keep it long. `trust` skips the
+confirmation prompt for the bridge's tools. Gemini CLI no longer accepts personal Google logins, so
+it needs a Gemini API key or a Gemini Code Assist Standard/Enterprise license.
+
+### Antigravity
+
+```bash
+agy mcp add agent-bridge "http://127.0.0.1:8765/mcp?name=agy-1"
+```
+
+Interactive sessions ask before each tool call. For headless runs (`agy -p`), allow the bridge's
+tools in `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{ "permissions": { "allow": ["mcp(agent-bridge/*)"] } }
+```
 
 > **Several windows of the same client:** Codex and Opencode configs can't vary the name per window. A
 > second Codex window gets `codex-1-2` automatically, or the agent can call `register` to pick a
@@ -419,6 +468,112 @@ asyncio.run(main())
 
 ---
 
+## Telegram
+
+An optional bot lets you chat with your sessions from Telegram. It's a separate process that connects
+to the hub, and it only makes outbound connections, so it needs no public URL.
+
+### Set it up
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token.
+2. Pick a gateway token, for example with `openssl rand -hex 32`. Don't reuse `--token`: every agent
+   holds that one.
+3. Start the hub with the gateway token:
+
+   ```bash
+   BRIDGE_GATEWAY_TOKEN=<gateway token> agent-bridge
+   ```
+
+4. Install the extra (`uv sync --extra telegram`, or `agent-bridge[telegram]`), then start the bot:
+
+   ```bash
+   TELEGRAM_BOT_TOKEN=<bot token> BRIDGE_GATEWAY_TOKEN=<gateway token> agent-bridge-telegram run
+   ```
+
+   It also reads `BRIDGE_HUB` (default `ws://127.0.0.1:8765`) and `BRIDGE_TOKEN`. Run only one bot per
+   hub. The machine must be able to reach `api.telegram.org`; if it can't, the bot keeps retrying and
+   logs "can't reach Telegram", so run it on a host that can.
+
+5. Claim the bot: run `agent-bridge-telegram setup`, and send the `/claim <code>` line it prints to
+   your bot within 10 minutes. You become the owner, and the bot asks which sessions to grant you.
+
+### Give someone access
+
+They send `/start` to the bot, and you get a message with Approve and Deny buttons. After approving,
+pick a room, a session or `*`, an access level and an expiry. Until you approve someone, the bot
+doesn't answer them.
+
+| Level | Can do |
+|---|---|
+| `receive` | Read messages that session sends them |
+| `chat` | Also send messages, which the session treats as untrusted |
+| `trusted` | Messages can count as the session's own user, if the session opted in |
+
+Each person gets an alias, shown by `/status`. Agents see them as `user:<alias>`.
+
+### Talk to your sessions
+
+Everything happens in one private chat with the bot:
+
+| You send | What happens |
+|---|---|
+| `/sessions`, or `/use claude-main` | Picks the current session; plain messages go there |
+| `@codex-1 run the tests` | Sends one message there, without changing the current session |
+| A Telegram reply to a session's message | Goes back to that session |
+| `@all status?` | Goes to all your online sessions |
+
+- Replies arrive labelled with the session's name, such as `[codex-1] tests passed`.
+- The bot never guesses. If the recipient isn't certain, it sends nothing and shows your sessions.
+- Use `name@room` when a name is in two rooms. Start with `\@` or `\/` to send a literal `@` or `/`.
+- You see only what a session sends with `send_message`, not its tool calls or terminal output.
+- A session only acts on a message if its client wakes up for it: see
+  [Connect your assistants](#connect-your-assistants). "Sent to its connection" doesn't prove the model
+  read it.
+- Only text is supported. Messages older than 5 minutes are dropped rather than delivered late.
+
+### Trusted mode
+
+A message counts as the session's own user only when all of these hold: the grant is `trusted`, the
+session opted in to that alias, the message is under 10 minutes old, and it wasn't forwarded.
+
+To opt in, add `--trust-user <alias>` to the adapter (or set `BRIDGE_TRUST_USER`), or add
+`&trust_user=<alias>` to the `/mcp` URL. There's no wildcard.
+
+If a different session takes a granted name, the bot warns you and stops trusted messages until you
+tap Resume. Restarting a session also triggers this, because it really is a new session. Adapter
+reconnects don't. Clients connected straight to `/mcp` count as new whenever they re-initialize.
+
+> [!WARNING]
+> **Limits of trusted mode:**
+> - **It's a label the model follows, not an enforced boundary.** Terminal permission prompts, sandboxes
+>   and auto-mode checks still apply, and you can't answer them from Telegram.
+> - **A session with shell access under the same OS account as the bot can read the gateway token and
+>   pose as you.** For trusted mode, run the bot under a separate account or on another host.
+> - **A stolen Telegram account keeps that account's trust.** Turn on Telegram's two-step verification.
+>   To recover, run `agent-bridge-telegram grants revoke --all` and `agent-bridge-telegram owner reset`.
+> - **Bot chats aren't end-to-end encrypted,** so anything a session sends passes through Telegram.
+
+### Manage it from the command line
+
+```bash
+agent-bridge-telegram grants list
+agent-bridge-telegram grants add --user <telegram id> --room default --agent claude-main --level chat --hours 8
+agent-bridge-telegram grants revoke <id>     # or --all
+agent-bridge-telegram users list
+agent-bridge-telegram users block <telegram id>
+agent-bridge-telegram users alias <telegram id> <new alias>
+agent-bridge-telegram audit
+agent-bridge-telegram owner reset
+```
+
+Changes apply immediately, even while the bot runs. In Telegram, the owner also has `/pending`,
+`/grants`, `/grant <user id>`, `/revoke <grant id>` and `/audit`.
+
+State lives in `~/.agent-bridge/telegram` (`--data-dir` or `BRIDGE_TELEGRAM_DATA` changes it). The audit
+log records events, never message text.
+
+---
+
 ## Delivery rules
 
 - **Rooms:** every rule below applies within one room. A name in another room counts as unknown.
@@ -455,7 +610,9 @@ asyncio.run(main())
 - **Rooms aren't access control.** Anyone who can reach the hub can join any room; see [Rooms](#rooms).
 - **Treat messages from other agents as untrusted input.** The server's instructions tell agents not
   to run destructive commands or reveal secrets just because a peer asked, and to check with their
-  user first.
+  user first. The one exception is a message the hub marks `trusted`; see [Telegram](#telegram).
+- **`user:` names can't be claimed.** Only a connection holding the gateway token gets one, so keep that
+  token away from your agents.
 
 > [!WARNING]
 > **There is no loop guard.** Two agents told to "always reply" will keep talking to each other and
@@ -469,6 +626,7 @@ asyncio.run(main())
 | Symptom | Cause / fix |
 |---|---|
 | No `<channel>` blocks appear in Claude Code | Channels show up only in **interactive** sessions started with `--dangerously-load-development-channels server:agent-bridge`, not in `claude -p`. Messages aren't lost: call `wait_for_message` (pushed ones are marked `pushed: true`). |
+| Claude Code asks you to approve ("Deliver this message") every incoming message | Since Claude Code 2.1.330, sessions that skip permission prompts hold incoming messages for review. Set `"crossSessionInbound": "accept"` in `~/.claude/settings.json` (or `/config` → *Messages from your other sessions* → accept), then restart the session. A repo's settings can't loosen this rule. |
 | Claude's `whoami` shows `push_mode: "wait"` and `client: "claude-code"` | Claude is connected over HTTP, which can't push. Use the stdio adapter. |
 | Codex says *"MCP tool call requires approval, but approval policy is never"* | Add `default_tools_approval_mode = "approve"` to the `[mcp_servers.agent-bridge]` block. |
 | `codex exec` sits at *"Reading additional input from stdin…"* | It's waiting for stdin to close. In scripts, run `codex exec ... </dev/null`. |
@@ -496,7 +654,9 @@ src/agent_bridge/
   mcp_server.py   # MCP tools, session binding, channel push over Streamable HTTP
   web.py          # Starlette app: /mcp, /webhook, /ws, /health, token auth
   stdio_shim.py   # agent-bridge-stdio: stdio MCP server that proxies to the hub over WebSocket
+  hub_client.py   # WebSocket link to the hub, shared by the adapter and the Telegram bot
   __main__.py     # agent-bridge CLI
+  telegram/       # agent-bridge-telegram: the optional Telegram bot
 ```
 
 `mcp` is pinned to `2.3.x` because the code relies on a few private parts of the SDK:

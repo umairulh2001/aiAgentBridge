@@ -20,12 +20,26 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from .hub import ALL_ROOMS, DEFAULT_ROOM, SOCKET, Binding, BridgeError, Hub, normalize_room
+from .hub import (
+    ALL_ROOMS,
+    DEFAULT_ROOM,
+    SOCKET,
+    Binding,
+    BridgeError,
+    Hub,
+    fingerprint_of,
+    normalize_room,
+    parse_trust_users,
+)
 from .mcp_server import Bridge
 
 log = logging.getLogger("agent_bridge")
 
 SESSION_IDLE_TIMEOUT = 24 * 3600.0
+
+CLOSE_BAD_ALIAS = 4400
+CLOSE_UNAUTHORIZED = 4401
+CLOSE_REPLACED = 4409
 
 
 def _room_filter(raw: str | None) -> str | None:
@@ -65,6 +79,7 @@ def create_app(
     hub: Hub | None = None,
     *,
     token: str | None = None,
+    gateway_token: str | None = None,
     wait_default: float = 50.0,
     keepalive: float = 15.0,
     allowed_hosts: list[str] | None = None,
@@ -101,24 +116,47 @@ def create_app(
         return JSONResponse({"status": "ok", "agents": hub.list(_room_filter(request.query_params.get("room")))})
 
     async def ws_endpoint(ws: WebSocket) -> None:
+        tasks: set[asyncio.Future[None]] = set()  # keeps a pending kick() from being collected
         await ws.accept()
         name = ws.query_params.get("name")
+        given = ws.headers.get("x-bridge-gateway")
+        user = ws.query_params.get("user")
+        if given is not None or user is not None:
+            if not gateway_token or not hmac.compare_digest((given or "").encode(), gateway_token.encode()):
+                await ws.close(CLOSE_UNAUTHORIZED)
+                return
         binding: Binding | None = None
-        if name:
+        if name or user:
 
             async def push(msg: dict[str, Any]) -> None:
                 await ws.send_json({"type": "message", **msg})
 
+            async def kick() -> None:
+                with contextlib.suppress(Exception):
+                    await ws.close(CLOSE_REPLACED)
+
+            instance = ws.headers.get("x-agent-instance")
             binding = Binding(
                 session_id=f"ws:{secrets.token_hex(4)}",
                 client=ws.query_params.get("client", "websocket"),
                 push_mode=SOCKET,
-                requested=name,
+                requested=name or "",
                 room=normalize_room(ws.query_params.get("room")),
                 push=push,
                 can_push=lambda: binding is not None and not binding.closed,
+                trust_users=parse_trust_users(ws.query_params.get("trust_user")),
             )
-            info = hub.register(binding)
+            if instance:
+                binding.fingerprint = fingerprint_of(instance)
+            if user is not None:
+                binding.on_evict = lambda: tasks.add(asyncio.ensure_future(kick()))
+                try:
+                    info = hub.register_user(binding, user)
+                except BridgeError:
+                    await ws.close(CLOSE_BAD_ALIAS)
+                    return
+            else:
+                info = hub.register(binding)
             await ws.send_json({"type": "registered", **info})
             await hub.flush(binding)
         try:
@@ -131,15 +169,22 @@ def create_app(
                     if binding is not None:
                         binding.touch()
                         hub.ensure_named(binding)
+                        if binding.gateway and binding.name is None:  # never fall through to a producer
+                            await ws.close(CLOSE_REPLACED)
+                            return
                     # Agents always act in their own room; send-only producers pick one per frame.
                     producer_room = frame.get("room") or ws.query_params.get("room")
                     if kind == "send":
+                        options: dict[str, Any] = {}
                         if binding is not None and binding.name:
                             sender, room = binding.name, binding.room
+                            if binding.gateway:
+                                expect = frame.get("expect")
+                                options = {"trust": frame.get("trust") is True, "expect": expect if isinstance(expect, str) else None}
                         else:
                             sender = "ext:" + str(frame.get("from") or "ws")[:32]
                             room = str(producer_room or DEFAULT_ROOM)
-                        report = await hub.send(sender, str(frame.get("to", "")), frame.get("content", ""), frame.get("reply_to"), room)
+                        report = await hub.send(sender, str(frame.get("to", "")), frame.get("content", ""), frame.get("reply_to"), room, **options)
                         reply: dict[str, Any] = {"type": "report", **report}
                     elif kind == "list":
                         if binding is not None:
@@ -147,7 +192,13 @@ def create_app(
                         else:
                             reply = {"type": "agents", "you": None, "agents": hub.list(_room_filter(producer_room))}
                     elif kind == "whoami" and binding is not None:
-                        reply = {"type": "whoami", "name": binding.name, "room": binding.room, "client": binding.client}
+                        reply = {
+                            "type": "whoami",
+                            "name": binding.name,
+                            "room": binding.room,
+                            "client": binding.client,
+                            "trust_users": sorted(binding.trust_users),
+                        }
                     elif kind == "register" and binding is not None:
                         reply = {"type": "registered", **hub.rename(binding, str(frame.get("name", "")))}
                     elif kind == "join" and binding is not None:

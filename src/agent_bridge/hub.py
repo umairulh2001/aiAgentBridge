@@ -11,6 +11,7 @@ bindings and hand the hub a push callable; the hub never imports MCP or Starlett
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import secrets
 import time
@@ -22,6 +23,7 @@ from typing import Any
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
 RESERVED = {"*", "hub"}
+USER_PREFIX = "user:"  # names only the hub can assign, to gateway connections
 BROADCAST = "*"
 ROOM_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
 DEFAULT_ROOM = "default"
@@ -32,6 +34,7 @@ INBOX_MAX = 500
 ACTIVE_WINDOW = 120.0  # a wait-mode holder that made a request this recently is "live"
 PUSH_TIMEOUT = 2.0
 OFFLINE_TTL = 24 * 3600.0
+TRUST_TTL = 600.0  # a trusted message that is read later than this arrives untrusted
 
 # Push modes
 CHANNEL = "channel"  # MCP notifications/claude/channel
@@ -70,6 +73,17 @@ def validate_room(room: str) -> str:
     return room
 
 
+def parse_trust_users(raw: str | None) -> frozenset[str]:
+    """The aliases a session opted in to, from a comma-separated list. There is no wildcard."""
+    aliases = {a.strip().lower() for a in (raw or "").split(",")}
+    return frozenset(a for a in aliases if NAME_RE.match(a))
+
+
+def fingerprint_of(instance: str) -> str:
+    """A public id for a session's private instance id: it can be compared, but not copied."""
+    return hashlib.sha256(instance.encode()).hexdigest()[:16]
+
+
 def normalize_room(raw: str | None) -> str:
     """Connect-time room: never fails. Bad ids are slugged, a missing one means the default room."""
     try:
@@ -96,6 +110,10 @@ class Binding:
     wait_alive: Callable[[], bool] = lambda: True  # is the pending wait's request still connected?
     last_seen: float = field(default_factory=now)
     note: str | None = None  # one-shot notice for the next tool result
+    gateway: bool = False  # holds a hub-assigned `user:` name
+    on_evict: Callable[[], None] | None = None  # called when another connection takes our name
+    trust_users: frozenset[str] = frozenset()  # aliases this session accepts as its own user
+    fingerprint: str = field(default_factory=lambda: secrets.token_hex(8))
 
     def touch(self) -> None:
         self.last_seen = now()
@@ -119,6 +137,7 @@ class Mailbox:
     offline_since: float | None = None
     client: str = ""
     push_mode: str = WAIT
+    fingerprint: str | None = None  # kept while offline, to spot a different session taking the name
 
     def enqueue(self, msg: dict[str, Any]) -> bool:
         """Queue a message; returns True if the oldest one had to be dropped."""
@@ -128,6 +147,23 @@ class Mailbox:
         self.inbox.append(msg)
         self.changed.set()
         return dropped
+
+
+def _outgoing(b: Binding, msg: dict[str, Any]) -> dict[str, Any]:
+    """The message as `b` receives it. Trust is decided here, when it leaves the hub, so a message
+    that waited too long or went to a different session arrives untrusted."""
+    out = {k: v for k, v in msg.items() if not k.startswith("_")}
+    sender = msg["from"]
+    if (
+        msg.get("_trust_until", 0) > now()
+        and sender.removeprefix(USER_PREFIX) in b.trust_users
+        and sender.startswith(USER_PREFIX)
+        and msg.get("_expect") == b.fingerprint
+    ):
+        out["trusted"] = True
+    if b.gateway and msg.get("_sender_fp"):
+        out["sender_fp"] = msg["_sender_fp"]
+    return out
 
 
 class Hub:
@@ -177,12 +213,15 @@ class Hub:
             old.name = None
             took_over = True
             mb.changed.set()  # release a stale waiter so it can't eat our messages
+            if old.on_evict is not None:
+                old.on_evict()
         elif mb.binding is None and mb.offline_since is not None:
             took_over = True
         mb.binding = binding
         mb.offline_since = None
         mb.client = binding.client
         mb.push_mode = binding.push_mode
+        mb.fingerprint = binding.fingerprint
         binding.name = name
         binding.evicted_by = None
         return {"name": name, "room": binding.room, "took_over": took_over, "queued": len(mb.inbox)}
@@ -221,7 +260,17 @@ class Hub:
         binding.requested = base
         return self._claim(binding, base)
 
+    def register_user(self, binding: Binding, alias: str) -> dict[str, Any]:
+        """Bind a gateway connection to `user:<alias>`, replacing any older connection for it."""
+        self._sweep()
+        name = USER_PREFIX + validate_name(alias.strip().lower())
+        binding.gateway = True
+        binding.requested = name
+        return {**self._attach(binding, name), "suffixed": False}
+
     def rename(self, binding: Binding, new: str) -> dict[str, Any]:
+        if binding.gateway:
+            raise BridgeError("a gateway connection can't change its name")
         new = validate_name(new.strip().lower())
         if binding.name == new:
             mb = self._own(binding)
@@ -240,6 +289,8 @@ class Hub:
     def join_room(self, binding: Binding, room: str) -> dict[str, Any]:
         """Move `binding` to another room. Refused while it has unread messages, so an old-room
         sender can't be confused with a same-named agent in the new room."""
+        if binding.gateway:
+            raise BridgeError("a gateway connection can't change rooms")
         room = validate_room(room)
         mb = self._own(binding)
         if room == binding.room:
@@ -257,7 +308,7 @@ class Hub:
 
     def ensure_named(self, binding: Binding) -> None:
         """Re-register a binding whose name was taken over by a newer session."""
-        if binding.name is None and not binding.closed:
+        if binding.name is None and not binding.closed and not binding.gateway:
             old = binding.requested
             info = self.register(binding)
             binding.note = (
@@ -290,6 +341,7 @@ class Hub:
                 "online": mb.binding is not None,
                 "push_mode": mb.push_mode,
                 "queued": len(mb.inbox),
+                "fingerprint": mb.fingerprint,
             }
             for mb in sorted(mbs, key=lambda m: (m.room, m.name))
         ]
@@ -297,9 +349,21 @@ class Hub:
     # ----------------------------------------------------------------- routing
 
     async def send(
-        self, sender: str, to: str, content: str, reply_to: str | None = None, room: str = DEFAULT_ROOM
+        self,
+        sender: str,
+        to: str,
+        content: str,
+        reply_to: str | None = None,
+        room: str = DEFAULT_ROOM,
+        *,
+        trust: bool = False,
+        expect: str | None = None,
     ) -> dict[str, Any]:
-        """Route a message within `room`. Only external (`ext:`) senders may use room "*" with to "*"."""
+        """Route a message within `room`. Only external (`ext:`) senders may use room "*" with to "*".
+
+        `trust` and `expect` are for gateway senders: `expect` is the fingerprint the recipient must
+        have, and a different one refuses the message.
+        """
         if not isinstance(content, str) or not content:
             raise BridgeError("content must be a non-empty string")
         if len(content.encode()) > MAX_CONTENT:
@@ -308,6 +372,8 @@ class Hub:
         everywhere = room == ALL_ROOMS
         if everywhere and not (sender.startswith("ext:") and to == BROADCAST):
             raise BridgeError('room "*" is only for external broadcasts (to "*")')
+        if sender.startswith(USER_PREFIX) and to == BROADCAST:
+            raise BridgeError("a gateway connection can't broadcast")
         room = room if everywhere else validate_room(room)
         box = self.rooms.get(room, {})
         if to == sender:
@@ -321,12 +387,23 @@ class Hub:
             "reply_to": reply_to,
             "room": room,
         }
+        if trust:
+            msg["_trust_until"] = now() + TRUST_TTL
+            msg["_expect"] = expect
+        if (me := box.get(sender)) is not None and me.fingerprint:
+            msg["_sender_fp"] = me.fingerprint
         report: dict[str, Any] = {"message_id": msg["id"], "pushed": [], "queued": [], "dropped_oldest": [], "unknown": []}
         if to == BROADCAST:
             pool = self._all() if everywhere else box.values()
             targets = [mb for mb in pool if mb.binding is not None and mb.name != sender]
         elif to in box:
+            if expect is not None and box[to].fingerprint != expect:
+                report["mismatch"] = [to]
+                return report
             targets = [box[to]]
+            b = box[to].binding
+            if trust and b is not None and sender.removeprefix(USER_PREFIX) not in b.trust_users:
+                report["trust_refused"] = [to]
         else:
             report["unknown"].append(to)
             report["hint"] = "unknown agent; call list_agents to see registered names"
@@ -349,7 +426,7 @@ class Hub:
         if b.push is None or b.closed or not b.can_push():
             return False
         try:
-            await asyncio.wait_for(b.push(msg), PUSH_TIMEOUT)
+            await asyncio.wait_for(b.push(_outgoing(b, msg)), PUSH_TIMEOUT)
             return True
         except Exception:
             return False
@@ -415,7 +492,7 @@ class Hub:
                     return {"evicted": True, "messages": [], "remaining": 0}
                 if mb.inbox:
                     async with mb.lock:
-                        out = [mb.inbox.popleft() for _ in range(min(max_items, len(mb.inbox)))]
+                        out = [_outgoing(binding, mb.inbox.popleft()) for _ in range(min(max_items, len(mb.inbox)))]
                         return {"messages": out, "remaining": len(mb.inbox)}
                 t = now()
                 if t >= deadline:
